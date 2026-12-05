@@ -351,6 +351,10 @@
     </div>
 
     <div class="loader-actions">
+      <div class="filter-group">
+        <label for="fMesSheet">Mes (Hoja):</label>
+        <select id="fMesSheet"></select>
+      </div>
       <button class="btn" id="btnChoose">📁 Cargar Archivo Diario</button>
       <button class="btn secondary" id="btnRefresh">🔄 Actualizar</button>
       <input type="file" id="fileInput" accept=".xlsx,.xls,.csv">
@@ -358,13 +362,6 @@
   </header>
 
   <div class="filters" id="filtersBar" style="display:none;">
-    <div class="filter-group">
-      <label for="fMes">Mes</label>
-      <select id="fMes">
-        <option value="">Todos los Meses</option>
-      </select>
-    </div>
-
     <div class="filter-group">
       <label for="fFecha">Fecha Solicitud</label>
       <select id="fFecha">
@@ -400,8 +397,8 @@
         <div class="filter-group">
           <label for="fChartModo">Agrupación:</label>
           <select id="fChartModo">
-            <option value="diario">Días del Mes / Fechas</option>
-            <option value="mensual">Evolutivo por Meses</option>
+            <option value="diario">Días del Mes Seleccionado</option>
+            <option value="mensual">Histórico por Meses</option>
           </select>
         </div>
       </div>
@@ -413,7 +410,7 @@
 
   <div id="content">
     <div class="empty">
-      <div class="big">Cargando datos desde la hoja "BASE" de Google Sheets…</div>
+      <div class="big">Cargando hojas y datos desde Google Sheets…</div>
       Por favor espere un momento.
     </div>
   </div>
@@ -421,28 +418,149 @@
 </div>
 
 <footer>
-  Sincronización automática activa con Google Sheets (Hoja <code>BASE</code>) · Destacado dinámico por cumplimiento de meta.
+  Sincronización automática activa con Google Sheets (Hojas <code>BASE_MM_YYYY</code> y <code>BASE</code>) · Destacado dinámico por cumplimiento de meta.
 </footer>
 
 <script>
 (function(){
   const WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbzcbACMQ3MJ6xOBVoh-e0TTHGTwXUYrnkcoA66e8KP9jgk2eCIBma9GizCF2EivcbJ02w/exec";
   const OBJETIVO = 0.60;
+  const MESES_NOMBRES = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC'];
+
+  let sheetCatalog = []; // [{ sheetName, labelName, sortOrder }]
+  let multiSheetData = {}; // { sheetName: parsedRows }
   let rawRows = [];
   let sortState = { zona: {key:'efectividad', dir:-1}, tecnico: {key:'efectividad', dir:-1} };
   let comboChartInstance = null;
 
-  const MESES_NOMBRES = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC'];
-
   const fileInput = document.getElementById('fileInput');
   document.getElementById('btnChoose').addEventListener('click', () => fileInput.click());
   fileInput.addEventListener('change', e => { if (e.target.files.length) handleFile(e.target.files[0]); e.target.value = ''; });
-  document.getElementById('btnRefresh').addEventListener('click', fetchFromGoogleSheets);
+  document.getElementById('btnRefresh').addEventListener('click', fetchAllSheetsFromGoogle);
 
-  window.addEventListener('DOMContentLoaded', fetchFromGoogleSheets);
+  window.addEventListener('DOMContentLoaded', fetchAllSheetsFromGoogle);
 
   function escapeHtml(s){
     return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+
+  function parseSheetMeta(sheetName) {
+    // Detecta hojas con formato BASE_11_2026 o BASE_10_2026
+    const m = String(sheetName).trim().match(/^BASE_(\d{1,2})_(\d{4})$/i);
+    if (m) {
+      const mm = m[1].padStart(2, '0');
+      const yyyy = m[2];
+      const idx = parseInt(mm, 10) - 1;
+      const mName = (idx >= 0 && idx < 12) ? MESES_NOMBRES[idx] : mm;
+      return {
+        sheetName,
+        labelName: `${mName} ${yyyy} (${sheetName})`,
+        shortLabel: `${mName} ${yyyy}`,
+        sortOrder: `${yyyy}-${mm}`,
+        isMonthly: true
+      };
+    }
+    if (String(sheetName).trim().toUpperCase() === 'BASE') {
+      return {
+        sheetName,
+        labelName: 'HISTÓRICO GENERAL (BASE)',
+        shortLabel: 'BASE',
+        sortOrder: '0000-00',
+        isMonthly: false
+      };
+    }
+    return null;
+  }
+
+  function buildFallbackCatalog() {
+    const now = new Date();
+    const list = [];
+    for (let i = 0; i < 6; i++) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const yyyy = d.getFullYear();
+      const sName = `BASE_${mm}_${yyyy}`;
+      const meta = parseSheetMeta(sName);
+      if (meta) list.push(meta);
+    }
+    list.push(parseSheetMeta('BASE'));
+    return list;
+  }
+
+  function populateSheetSelector(preserveSelection = true) {
+    const sel = document.getElementById('fMesSheet');
+    const prevVal = preserveSelection ? sel.value : '';
+
+    // Mostrar hojas mensuales disponibles con datos (o todas las detectadas) + BASE si tiene datos
+    const available = sheetCatalog.filter(item => {
+      const rows = multiSheetData[item.sheetName];
+      return Array.isArray(rows) && rows.length > 0;
+    });
+
+    const listToRender = available.length > 0 ? available : sheetCatalog;
+    sel.innerHTML = listToRender.map(item =>
+      `<option value="${escapeHtml(item.sheetName)}">${escapeHtml(item.labelName)}</option>`
+    ).join('');
+
+    if (prevVal && listToRender.some(i => i.sheetName === prevVal)) {
+      sel.value = prevVal;
+    } else if (listToRender.length > 0) {
+      sel.value = listToRender[0].sheetName;
+    }
+  }
+
+  async function fetchAllSheetsFromGoogle() {
+    document.getElementById('content').innerHTML = '<div class="empty"><div class="big">Sincronizando hojas mensuales desde Google Sheets…</div>Por favor espere un momento.</div>';
+
+    let discoveredNames = [];
+    try {
+      const res = await fetch(WEBHOOK_URL + "?action=sheets", { method: 'GET' });
+      const data = await res.json();
+      if (data && Array.isArray(data.sheets)) {
+        discoveredNames = data.sheets;
+      }
+    } catch (e) {
+      console.warn('No se pudo listar hojas dinámicamente, usando catálogo por defecto:', e);
+    }
+
+    if (discoveredNames.length > 0) {
+      const parsed = discoveredNames.map(parseSheetMeta).filter(Boolean);
+      // Ordenar meses más recientes primero, dejando BASE al final
+      parsed.sort((a, b) => b.sortOrder.localeCompare(a.sortOrder));
+      sheetCatalog = parsed.length > 0 ? parsed : buildFallbackCatalog();
+    } else {
+      sheetCatalog = buildFallbackCatalog();
+    }
+
+    multiSheetData = {};
+    const fetchPromises = sheetCatalog.map(item =>
+      fetch(`${WEBHOOK_URL}?action=get&sheet=${encodeURIComponent(item.sheetName)}`, { method: 'GET' })
+        .then(r => r.json())
+        .then(rows => {
+          if (Array.isArray(rows) && rows.length > 0) {
+            multiSheetData[item.sheetName] = parseRows(rows);
+          }
+        })
+        .catch(() => {})
+    );
+
+    await Promise.all(fetchPromises);
+
+    populateSheetSelector(true);
+    const activeSheet = document.getElementById('fMesSheet').value;
+
+    if (multiSheetData[activeSheet] && multiSheetData[activeSheet].length > 0) {
+      rawRows = multiSheetData[activeSheet];
+      populateFilters();
+      document.getElementById('filtersBar').style.display = 'flex';
+      document.getElementById('chartSection').style.display = 'block';
+      render();
+    } else {
+      document.getElementById('filtersBar').style.display = 'none';
+      document.getElementById('chartSection').style.display = 'none';
+      document.getElementById('kpiSection').innerHTML = '';
+      document.getElementById('content').innerHTML = '<div class="empty"><div class="big">No hay registros en las hojas consultadas</div>Carga un archivo Excel diario para poblar la información del mes.</div>';
+    }
   }
 
   function formatExcelDate(rawVal) {
@@ -473,20 +591,14 @@
     return strVal.split(' ')[0].split('T')[0];
   }
 
-  function extractMonthInfo(fechaStr) {
-    if (!fechaStr || fechaStr === 'SIN FECHA' || !fechaStr.includes('/')) {
-      return { monthKey: '', monthLabel: '' };
-    }
+  function extractMonthSheetFromDate(fechaStr) {
+    if (!fechaStr || !fechaStr.includes('/')) return null;
     const parts = fechaStr.split('/');
-    if (parts.length < 3) return { monthKey: '', monthLabel: '' };
+    if (parts.length < 3) return null;
     const mm = parts[1].padStart(2, '0');
     const yyyy = parts[2];
-    const mIdx = parseInt(mm, 10) - 1;
-    const mName = (mIdx >= 0 && mIdx < 12) ? MESES_NOMBRES[mIdx] : mm;
-    return {
-      monthKey: `${yyyy}-${mm}`,
-      monthLabel: `${mName} ${yyyy}`
-    };
+    if (!/^\d{2}$/.test(mm) || !/^\d{4}$/.test(yyyy)) return null;
+    return `BASE_${mm}_${yyyy}`;
   }
 
   function handleFile(file){
@@ -520,14 +632,48 @@
             json.push(obj);
           }
         }
-        
-        rawRows = parseRows(json);
+
+        // Agrupar filas por mes (BASE_MM_YYYY) según F.Soli para guardarlas en su hoja correspondiente
+        const groupedBySheet = {};
+        json.forEach(rowObj => {
+          const fStr = formatExcelDate(rowObj['F.Soli']);
+          const targetSheet = extractMonthSheetFromDate(fStr) || document.getElementById('fMesSheet').value || 'BASE';
+          if (!groupedBySheet[targetSheet]) groupedBySheet[targetSheet] = [];
+          groupedBySheet[targetSheet].push(rowObj);
+        });
+
+        const targetSheets = Object.keys(groupedBySheet);
+        targetSheets.forEach(sName => {
+          const newParsed = parseRows(groupedBySheet[sName]);
+          if (!multiSheetData[sName]) {
+            multiSheetData[sName] = newParsed;
+          } else {
+            multiSheetData[sName] = [...multiSheetData[sName], ...newParsed];
+          }
+          if (!sheetCatalog.some(c => c.sheetName === sName)) {
+            const meta = parseSheetMeta(sName);
+            if (meta) {
+              sheetCatalog.push(meta);
+              sheetCatalog.sort((a, b) => b.sortOrder.localeCompare(a.sortOrder));
+            }
+          }
+          saveToGoogleSheets(sName, groupedBySheet[sName]);
+        });
+
+        // Seleccionar automáticamente el mes principal del archivo cargado
+        const primarySheet = targetSheets[0];
+        populateSheetSelector(false);
+        if (primarySheet) {
+          document.getElementById('fMesSheet').value = primarySheet;
+          rawRows = multiSheetData[primarySheet] || [];
+        } else {
+          rawRows = parseRows(json);
+        }
+
         populateFilters();
         document.getElementById('filtersBar').style.display = 'flex';
         document.getElementById('chartSection').style.display = 'block';
         render();
-
-        saveToGoogleSheets(json);
       } catch(err) {
         alert('Error al leer el archivo: ' + err.message);
       }
@@ -544,7 +690,6 @@
       }
 
       let fecha = formatExcelDate(r['F.Soli']);
-      let { monthKey, monthLabel } = extractMonthInfo(fecha);
       let estadoRaw = String(r['Estado'] || '').trim().toUpperCase();
       let motivoCanc = String(r['Motivo Cancelación'] || '').trim().toUpperCase();
       let motivoRegestion = String(r['Motivo Regestión'] || '').trim().toUpperCase();
@@ -567,43 +712,19 @@
       let esExcluido = (estado === 'REGESTION' && motivoRegestion === 'REASIGNACIÓN - CUADRILLA DISPONIBLE');
 
       let tecnico = String(r['Cuadrilla'] || 'SIN ASIGNAR').trim();
-      return { distrito, fecha, monthKey, monthLabel, estado, tecnico, esExcluido };
+      return { distrito, fecha, estado, tecnico, esExcluido };
     }).filter(r => r.distrito || r.tecnico);
   }
 
   function populateFilters(){
-    populateMonthSelect();
     populateDateSelect();
     populateCuadrillaSelect();
   }
 
-  function populateMonthSelect(){
-    const mSelect = document.getElementById('fMes');
-    const currentVal = mSelect.value;
-    const monthMap = new Map();
-
-    rawRows.forEach(r => {
-      if (r.monthKey && !monthMap.has(r.monthKey)) {
-        monthMap.set(r.monthKey, r.monthLabel);
-      }
-    });
-
-    const sortedMonths = [...monthMap.entries()].sort((a, b) => b[0].localeCompare(a[0]));
-    mSelect.innerHTML = '<option value="">Todos los Meses</option>' +
-      sortedMonths.map(([key, label]) => `<option value="${key}">${escapeHtml(label)}</option>`).join('');
-
-    if (monthMap.has(currentVal)) {
-      mSelect.value = currentVal;
-    }
-  }
-
   function populateDateSelect(){
     const fSelect = document.getElementById('fFecha');
-    const selectedMonth = document.getElementById('fMes').value;
     const currentVal = fSelect.value;
-
-    const sourceRows = selectedMonth ? rawRows.filter(r => r.monthKey === selectedMonth) : rawRows;
-    const uniqueDates = [...new Set(sourceRows.map(r => r.fecha))].filter(f => f && f !== 'SIN FECHA');
+    const uniqueDates = [...new Set(rawRows.map(r => r.fecha))].filter(f => f && f !== 'SIN FECHA');
     
     uniqueDates.sort((a,b) => {
       const [d1, m1, y1] = a.split('/').map(Number);
@@ -631,43 +752,29 @@
 
     if (uniqueCuadrillas.includes(currentVal)) {
       cSelect.value = currentVal;
+    } else {
+      cSelect.value = '';
     }
   }
 
-  function fetchFromGoogleSheets(){
-    document.getElementById('content').innerHTML = '<div class="empty"><div class="big">Cargando datos desde la hoja "BASE"…</div></div>';
-    fetch(WEBHOOK_URL + "?action=get", { method: 'GET' })
-      .then(res => res.json())
-      .then(data => {
-        if (Array.isArray(data) && data.length > 0) {
-          rawRows = parseRows(data);
-          populateFilters();
-          document.getElementById('filtersBar').style.display = 'flex';
-          document.getElementById('chartSection').style.display = 'block';
-          render();
-        } else {
-          document.getElementById('content').innerHTML = '<div class="empty"><div class="big">No hay registros en la hoja "BASE"</div>Carga un archivo Excel diario para poblar la información.</div>';
-        }
-      })
-      .catch(err => {
-        console.warn('Aviso de carga remota:', err);
-      });
-  }
-
-  function saveToGoogleSheets(jsonData){
+  function saveToGoogleSheets(sheetName, jsonData){
     fetch(WEBHOOK_URL, {
       method: 'POST',
       mode: 'no-cors',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sheet: "BASE", rows: jsonData })
+      body: JSON.stringify({ sheet: sheetName, rows: jsonData })
     }).then(() => {
-      console.log('Sincronización automática exitosa con la hoja "BASE".');
+      console.log(`Sincronización automática exitosa con la hoja "${sheetName}".`);
     }).catch(err => console.error('Error al sincronizar automáticamente:', err));
   }
 
-  document.getElementById('fMes').addEventListener('change', () => {
-    populateDateSelect();
+  // Cambio de pestaña de mes (BASE_11_2026, BASE_10_2026, etc.)
+  document.getElementById('fMesSheet').addEventListener('change', () => {
+    const selectedSheet = document.getElementById('fMesSheet').value;
     document.getElementById('fChartModo').value = 'diario';
+    document.getElementById('fFecha').value = '';
+    rawRows = multiSheetData[selectedSheet] || [];
+    populateFilters();
     render();
   });
 
@@ -677,8 +784,6 @@
   document.getElementById('fBuscar').addEventListener('input', render);
   
   document.getElementById('btnReset').addEventListener('click', () => {
-    document.getElementById('fMes').value = '';
-    populateDateSelect();
     document.getElementById('fFecha').value = '';
     document.getElementById('fCuadrilla').value = '';
     document.getElementById('fBuscar').value = '';
@@ -697,7 +802,6 @@
 
   function aggregate(rows, keyFn){
     const map = new Map();
-    // Excluimos del cálculo y conteo aquellos marcados como esExcluido
     rows.filter(r => !r.esExcluido).forEach(r => {
       const key = keyFn(r);
       if (!key) return;
@@ -739,26 +843,22 @@
   function render(){
     if (!rawRows.length) return;
     const search = document.getElementById('fBuscar').value.trim().toLowerCase();
-    const selectedMonth = document.getElementById('fMes').value;
     const selectedDate = document.getElementById('fFecha').value;
     const selectedCuadrilla = document.getElementById('fCuadrilla').value;
 
     let filteredRows = rawRows.filter(r =>
-      (!selectedMonth || r.monthKey === selectedMonth) &&
       (!selectedDate || r.fecha === selectedDate) &&
       (!selectedCuadrilla || r.tecnico === selectedCuadrilla)
     );
 
-    // Contar cuántos están excluidos (según filtros aplicados)
     const totalExcluidos = filteredRows.filter(r => r.esExcluido).length;
 
     let zonaList = aggregate(filteredRows, r => r.distrito);
     let tecList = aggregate(filteredRows, r => r.tecnico);
 
-    // Para el gráfico: respeta el mes y la cuadrilla seleccionada, mostrando todos los días de ese mes
-    const rowsForChart = rawRows.filter(r =>
-      (!selectedMonth || r.monthKey === selectedMonth) &&
-      (!selectedCuadrilla || r.tecnico === selectedCuadrilla)
+    // Datos diarios del mes seleccionado filtrados por cuadrilla (si aplica)
+    const rowsForDailyChart = rawRows.filter(r =>
+      !selectedCuadrilla || r.tecnico === selectedCuadrilla
     );
 
     if (search){
@@ -768,7 +868,7 @@
 
     const globalTotals = totals(aggregate(filteredRows, r => 'ALL'));
     renderKpis(globalTotals, totalExcluidos);
-    renderChart(rowsForChart);
+    renderChart(rowsForDailyChart);
     renderTable('zona', 'Resumen por Distrito (Zona)', zonaList);
     renderTable('tecnico', 'Resumen por Cuadrilla (Técnico)', tecList);
   }
@@ -794,10 +894,11 @@
     }</div>`;
   }
 
-  function renderChart(rowsForChart){
+  function renderChart(rowsForDailyChart){
     const modo = document.getElementById('fChartModo').value;
-    const selectedMonth = document.getElementById('fMes').value;
+    const selectedSheet = document.getElementById('fMesSheet').value;
     const selectedCuadrilla = document.getElementById('fCuadrilla').value;
+    const sheetMeta = sheetCatalog.find(s => s.sheetName === selectedSheet);
 
     const titleEl = document.getElementById('chartTitle');
     const subtitleEl = document.getElementById('chartSubtitle');
@@ -816,21 +917,26 @@
       titleEl.textContent = 'Evolución Histórica por Mes';
       subtitleEl.textContent = 'Columna: Asignados · Línea y puntos resaltados en color corporativo (#FF5A0A) para meses que alcanzaron o superaron la meta del 60%';
 
-      const rowsAllMonths = rawRows.filter(r => !selectedCuadrilla || r.tecnico === selectedCuadrilla);
-      const monthList = aggregate(rowsAllMonths, r => r.monthKey ? `${r.monthKey}|${r.monthLabel}` : '');
-      sortedSeries = monthList
-        .sort((a, b) => a.key.localeCompare(b.key))
-        .map(item => ({
-          ...item,
-          displayLabel: item.key.split('|')[1] || item.key
-        }));
+      const monthlySheets = sheetCatalog
+        .filter(item => item.isMonthly && Array.isArray(multiSheetData[item.sheetName]) && multiSheetData[item.sheetName].length > 0)
+        .sort((a, b) => a.sortOrder.localeCompare(b.sortOrder));
+
+      sortedSeries = monthlySheets.map(item => {
+        const rowsMes = multiSheetData[item.sheetName].filter(r => !selectedCuadrilla || r.tecnico === selectedCuadrilla);
+        const t = totals(aggregate(rowsMes, r => 'ALL'));
+        return {
+          displayLabel: item.shortLabel,
+          asignados: t.asignados,
+          finalizado: t.finalizado,
+          efectividad: t.efectividad
+        };
+      });
     } else {
-      const mSelect = document.getElementById('fMes');
-      const monthText = selectedMonth ? mSelect.options[mSelect.selectedIndex].text : 'Todas las Fechas';
-      titleEl.textContent = selectedMonth ? `Evolución Diaria — ${monthText}` : 'Evolución Diaria por Fecha';
+      const mesLabel = sheetMeta ? sheetMeta.shortLabel : selectedSheet;
+      titleEl.textContent = `Evolución Diaria — ${mesLabel}`;
       subtitleEl.textContent = 'Columna: Asignados · Línea y puntos resaltados en color corporativo (#FF5A0A) solo para los días que alcanzaron o superaron la meta del 60%';
 
-      const fechaList = aggregate(rowsForChart, r => r.fecha);
+      const fechaList = aggregate(rowsForDailyChart, r => r.fecha);
       sortedSeries = fechaList
         .filter(d => d.key && d.key !== 'SIN FECHA')
         .sort((a,b) => {
@@ -840,7 +946,7 @@
         })
         .map(item => ({
           ...item,
-          displayLabel: selectedMonth ? item.key.slice(0, 5) : item.key
+          displayLabel: sheetMeta && sheetMeta.isMonthly ? item.key.slice(0, 5) : item.key
         }));
     }
 
@@ -1028,12 +1134,11 @@
   document.getElementById('btnExport').addEventListener('click', () => {
     if (!rawRows.length) return;
     const wb = XLSX.utils.book_new();
-    const selectedMonth = document.getElementById('fMes').value;
+    const selectedSheet = document.getElementById('fMesSheet').value;
     const selectedDate = document.getElementById('fFecha').value;
     const selectedCuadrilla = document.getElementById('fCuadrilla').value;
 
     let filteredRows = rawRows.filter(r =>
-      (!selectedMonth || r.monthKey === selectedMonth) &&
       (!selectedDate || r.fecha === selectedDate) &&
       (!selectedCuadrilla || r.tecnico === selectedCuadrilla)
     );
@@ -1049,7 +1154,7 @@
 
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(formatData(zonaList)), 'POR_DISTRITO');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(formatData(tecList)), 'POR_CUADRILLA');
-    const suffix = selectedDate ? selectedDate.replace(/\//g,'-') : (selectedMonth || 'HISTORICO');
+    const suffix = selectedDate ? selectedDate.replace(/\//g,'-') : (selectedSheet || 'HISTORICO');
     XLSX.writeFile(wb, `Reporte_TECSYCOM_WIN_${suffix}.xlsx`);
   });
 
